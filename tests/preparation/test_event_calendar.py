@@ -1,7 +1,7 @@
 """The event calendar: sources, the ledger's point-in-time dating, and the builder."""
 
 import logging
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import pandas as pd
 import pytest
@@ -112,6 +112,25 @@ class TestMerge:
         ledger, _, superseded = merge(ledger, _rows(("2026-10-02 12:30", "NFP"), source="b"), "b", self.FETCH, SPAN)
         assert superseded == 0 and len(ledger) == 2
 
+    def test_a_row_is_confirmed_when_published_or_else_once_it_happens(self):
+        rows = _rows(("2026-10-14 12:30", "CPI"), ("2026-10-21 20:00", "EARNINGS"))
+        rows.loc[rows["event"] == "EARNINGS", "confirmed"] = False
+        ledger, _, _ = merge(empty_ledger(), rows, "test:src", self.FETCH, SPAN)
+        confirmed_at = dict(zip(ledger["event"], ledger["confirmed_at"]))
+        assert confirmed_at["CPI"] == T("2026-09-23 12:30", tz="UTC")  # its as_of
+        assert confirmed_at["EARNINGS"] == T("2026-10-21 20:00", tz="UTC")
+
+    def test_a_later_fetch_confirms_a_listed_row_at_the_fetch(self):
+        rows = _rows(("2026-10-21 20:00", "EARNINGS"))
+        rows["confirmed"] = False
+        ledger, _, _ = merge(empty_ledger(), rows, "test:src", self.FETCH, SPAN)
+        announced = T("2026-10-06", tz="UTC")
+        ledger, added, _ = merge(ledger, _rows(("2026-10-21 20:00", "EARNINGS")), "test:src", announced, SPAN)
+        assert added == 0 and ledger["confirmed_at"].item() == announced
+        # a fetch that no longer confirms it does not take the confirmation back
+        ledger, _, _ = merge(ledger, rows, "test:src", T("2026-10-08", tz="UTC"), SPAN)
+        assert ledger["confirmed_at"].item() == announced
+
 
 class TestKnownAt:
     def test_a_cutoff_before_a_move_sees_the_original_date_and_one_after_the_new(self):
@@ -142,7 +161,31 @@ class TestKnownAt:
             "scope",
             "detail",
             "source",
+            "confirmed",
         ]
+
+    def test_a_projected_date_is_confirmed_from_its_announcement_on(self):
+        rows = _rows(("2026-10-21 20:00", "EARNINGS"))
+        rows["confirmed"] = False
+        ledger, _, _ = merge(empty_ledger(), rows, "test:src", T("2026-09-01", tz="UTC"), SPAN)
+        announced = _rows(("2026-10-21 20:00", "EARNINGS"))
+        ledger, _, _ = merge(ledger, announced, "test:src", T("2026-10-06", tz="UTC"), SPAN)
+        assert list(known_at(ledger, T("2026-10-05", tz="UTC"))["confirmed"]) == [False]
+        assert list(known_at(ledger, T("2026-10-06", tz="UTC"))["confirmed"]) == [True]
+
+    def test_a_ledger_without_confirmations_confirms_earnings_once_they_happen(self, tmp_path):
+        ledger, _, _ = merge(
+            empty_ledger(),
+            _rows(("2026-10-14 12:30", "CPI"), ("2026-10-21 20:00", "EARNINGS")),
+            "test:src",
+            T("2026-10-01", tz="UTC"),
+            SPAN,
+        )
+        path = tmp_path / LEDGER_FILE
+        ledger.drop(columns="confirmed_at").to_parquet(path, index=False)
+        view = known_at(read_ledger(path), T("2026-10-20", tz="UTC"))
+        assert dict(zip(view["event"], view["confirmed"])) == {"CPI": True, "EARNINGS": False}
+        assert list(known_at(read_ledger(path), T("2026-10-22", tz="UTC"))["confirmed"]) == [True, True]
 
 
 class TestConcerns:
@@ -370,6 +413,41 @@ class TestEarnings:
         out, _ = earnings.fetch(*past, session=again, pause_seconds=0, settled_file=settled)
         assert [params["date"] for _, params in again.calls] == [report.isoformat()]
         assert set(out) == {"nasdaq:TSLA"}
+
+    def test_confirmed_day_reads_only_a_date_the_company_announced(self):
+        def page(text):
+            return {"data": {"reportText": text}}
+
+        expected = "Micron Technology, Inc. is expected* to report earnings on  12/17/2026 after market close."
+        assert earnings.confirmed_day(page(expected)) == date(2026, 12, 17)
+        estimated = "Tesla, Inc. is estimated to report earnings on  01/27/2027. The upcoming earnings date"
+        assert earnings.confirmed_day(page(estimated)) is None
+        assert earnings.confirmed_day(page("Our vendor hasn't provided us with the upcoming report date.")) is None
+        assert earnings.confirmed_day({"data": None}) is None
+
+    def test_fetch_confirms_an_upcoming_date_only_on_the_companys_announcement(self):
+        today = datetime.now(timezone.utc).date()
+        report = next(today + timedelta(days=n) for n in range(1, 8) if (today + timedelta(days=n)).weekday() < 5)
+        past = next(today - timedelta(days=n) for n in range(1, 8) if (today - timedelta(days=n)).weekday() < 5)
+        pages = {
+            "TSLA": f"is expected* to report earnings on  {report:%m/%d/%Y} after market close.",
+            "SPCX": f"is estimated to report earnings on  {report:%m/%d/%Y}.",
+        }
+
+        def answer(url, params):
+            if "/analyst/" in url:
+                return FakeResponse({"data": {"reportText": pages[url.split("/")[-2]]}})
+            if params["date"] == report.isoformat():
+                return FakeResponse(_nasdaq_day({"symbol": "TSLA"}, {"symbol": "SPCX"}))
+            return FakeResponse(_nasdaq_day({"symbol": "NVDA"}) if params["date"] == past.isoformat() else {})
+
+        session = FakeSession(answer)
+        out, _ = earnings.fetch(past, report, session=session, pause_seconds=0)
+        assert out["nasdaq:TSLA"]["confirmed"].tolist() == [True]
+        assert out["nasdaq:SPCX"]["confirmed"].tolist() == [False]
+        assert out["nasdaq:NVDA"]["confirmed"].tolist() == [False]  # past: confirmed by the ledger once it happened
+        checked = sorted(url.split("/")[-2] for url, _ in session.calls if "/analyst/" in url)
+        assert checked == ["SPCX", "TSLA"]
 
     def test_the_read_logs_its_progress(self, caplog):
         session = FakeSession(lambda url, params: FakeResponse({}))

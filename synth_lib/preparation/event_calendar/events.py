@@ -2,10 +2,13 @@
 
 An event row says when it happens (`time_utc`), what it is (`event`), which assets it concerns
 (`scope`: `all`, or asset names separated by commas), a free-text `detail` and the `source` that
-listed it. The ledger adds `as_of`, the time by which the date was public, and `superseded_at`, the
-time a later fetch stopped listing it (a moved or cancelled release). `known_at(ledger, t)` is the
-calendar as it stood at `t`: what a snapshot freezes at its cutoff, so a champion never sees a date
-published after it.
+listed it. The ledger adds `as_of`, the time by which the date was public, `superseded_at`, the
+time a later fetch stopped listing it (a moved or cancelled release), and `confirmed_at`, the time
+by which whoever sets the date had announced it: an official schedule's dates are confirmed when
+published, a projected earnings date once the company announces it, or else once it happens.
+`known_at(ledger, t)` is the calendar as it stood at `t`, with `confirmed` true for the dates
+confirmed by then: what a snapshot freezes at its cutoff, so a champion never sees a date published
+after it.
 """
 
 from __future__ import annotations
@@ -28,8 +31,9 @@ VIEW_FILE = "events.parquet"
 CALENDAR_ENV = "SYNTH_BENCHMARK_CALENDAR"
 ALL_ASSETS = "all"
 
-VIEW_COLUMNS = ["time_utc", "event", "scope", "detail", "source"]
-LEDGER_COLUMNS = [*VIEW_COLUMNS, "as_of", "superseded_at"]
+ROW_COLUMNS = ["time_utc", "event", "scope", "detail", "source"]
+VIEW_COLUMNS = [*ROW_COLUMNS, "confirmed"]
+LEDGER_COLUMNS = [*ROW_COLUMNS, "as_of", "superseded_at", "confirmed_at"]
 KEY = ["time_utc", "event", "scope"]
 
 # Days before an event by which its date is always public. A source's first fetch dates its rows
@@ -59,18 +63,20 @@ def new_york(day: date, hour: int, minute: int) -> pd.Timestamp:
 
 
 def event_frame(rows: list[dict]) -> pd.DataFrame:
-    """Event rows as a view-shaped frame, sorted by time."""
+    """Event rows as a view-shaped frame, sorted by time. A row that does not say is `confirmed`."""
     frame = pd.DataFrame(rows, columns=VIEW_COLUMNS)
     frame["time_utc"] = pd.to_datetime(frame["time_utc"], utc=True)
-    for column in VIEW_COLUMNS[1:]:
+    for column in ROW_COLUMNS[1:]:
         frame[column] = frame[column].fillna("").astype(str)
+    confirmed = frame["confirmed"].astype(object)
+    frame["confirmed"] = confirmed.where(confirmed.notna(), True).astype(bool)
     return frame.sort_values(KEY, kind="stable").reset_index(drop=True)
 
 
 def empty_ledger() -> pd.DataFrame:
-    frame = event_frame([])
-    frame["as_of"] = pd.Series(dtype="datetime64[ns, UTC]")
-    frame["superseded_at"] = pd.Series(dtype="datetime64[ns, UTC]")
+    frame = event_frame([])[ROW_COLUMNS]
+    for column in ("as_of", "superseded_at", "confirmed_at"):
+        frame[column] = pd.Series(dtype="datetime64[ns, UTC]")
     return frame
 
 
@@ -78,8 +84,14 @@ def read_ledger(path: Path) -> pd.DataFrame:
     if not path.exists():
         return empty_ledger()
     frame = pd.read_parquet(path)
-    for column in ("time_utc", "as_of", "superseded_at"):
+    if "confirmed_at" not in frame:
+        frame["confirmed_at"] = pd.NaT
+    for column in ("time_utc", "as_of", "superseded_at", "confirmed_at"):
         frame[column] = pd.to_datetime(frame[column], utc=True)
+    # A ledger written before `confirmed_at`: earnings dates are confirmed once they happen, the rest when published.
+    frame["confirmed_at"] = frame["confirmed_at"].fillna(
+        frame["time_utc"].where(frame["event"] == "EARNINGS", frame["as_of"])
+    )
     return frame[LEDGER_COLUMNS]
 
 
@@ -113,11 +125,13 @@ def merge(
     """Folds one source's fetch of the event times in `span` [start, end) into the ledger. Returns
     (ledger, rows added, rows superseded).
 
-    Rows the ledger already lists stay as they are. A new row is dated at the fetch, or, on the
-    source's first fetch, `PUBLISHED_DAYS_AHEAD` before the event. An upcoming row in `span` that the
-    fetch no longer lists is superseded at the fetch; a past one, or one outside `span`, never is. A
-    fetch that is empty, or that would supersede more than one upcoming row, raises `TruncatedFetch`
-    unless `allow_losses`.
+    Rows the ledger already lists stay as they are, but for their confirmation. A new row is dated at
+    the fetch, or, on the source's first fetch, `PUBLISHED_DAYS_AHEAD` before the event; it is
+    confirmed at that date if the fetch says so, otherwise once it happens. A row the ledger lists
+    that the fetch now confirms is confirmed at the fetch, if not before. An upcoming row in `span`
+    that the fetch no longer lists is superseded at the fetch; a past one, or one outside `span`,
+    never is. A fetch that is empty, or that would supersede more than one upcoming row, raises
+    `TruncatedFetch` unless `allow_losses`.
     """
     fetched = fetched.drop_duplicates(KEY).assign(source=source)
     if fetched.empty:
@@ -141,8 +155,12 @@ def merge(
     else:
         added["as_of"] = fetched_at
     added["superseded_at"] = pd.Series(pd.NaT, index=added.index, dtype="datetime64[ns, UTC]")
+    added["confirmed_at"] = added["as_of"].where(added["confirmed"], added["time_utc"])
     out = ledger.copy()
     out.loc[lost, "superseded_at"] = fetched_at
+    confirmed = set(_keys(fetched[fetched["confirmed"]]))
+    now_confirmed = current.index[[key in confirmed for key in _keys(current)]]
+    out.loc[now_confirmed, "confirmed_at"] = out.loc[now_confirmed, "confirmed_at"].clip(upper=fetched_at)
     if not added.empty:
         out = pd.concat([out, added[LEDGER_COLUMNS]], ignore_index=True)
     out = out.sort_values([*KEY, "as_of"], kind="stable").reset_index(drop=True)
@@ -150,10 +168,12 @@ def merge(
 
 
 def known_at(ledger: pd.DataFrame, at: pd.Timestamp) -> pd.DataFrame:
-    """The calendar as it stood at `at`: rows public by then that no fetch had dropped yet."""
+    """The calendar as it stood at `at`: rows public by then that no fetch had dropped yet, each
+    `confirmed` if it was by then."""
     public = ledger["as_of"] <= at
     standing = ledger["superseded_at"].isna() | (ledger["superseded_at"] > at)
-    view = ledger.loc[public & standing, VIEW_COLUMNS].drop_duplicates(KEY)
+    rows = ledger.loc[public & standing].drop_duplicates(KEY)
+    view = rows.assign(confirmed=rows["confirmed_at"] <= at)[VIEW_COLUMNS]
     return view.sort_values(KEY, kind="stable").reset_index(drop=True)
 
 
